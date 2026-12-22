@@ -146,7 +146,7 @@ impl Slack {
         Ok(field("file_id")?.to_string())
     }
 
-    pub fn download(&self, url: &str, path: &Path) -> Result<u64> {
+    pub fn download(&self, url: &str, path: &Path) -> Result<()> {
         if !url.starts_with(FILES) {
             bail!("the file is not stored in Slack");
         }
@@ -162,7 +162,8 @@ impl Slack {
             .with_context(|| format!("creating {}", path.display()))?;
         response.copy_to(&mut file).inspect_err(|_| {
             let _ = fs::remove_file(path);
-        }).context("saving the file")
+        }).context("saving the file")?;
+        Ok(())
     }
 
     pub fn pages(&self, method: &str, params: &[(&str, &str)], key: &str, max: usize) -> Result<Vec<Value>> {

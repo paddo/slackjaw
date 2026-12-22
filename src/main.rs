@@ -1,7 +1,9 @@
+mod render;
 mod slack;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
+use render::{bold, clean, dim, print_message, text, width};
 use serde_json::{Value, json};
 use slack::Slack;
 use std::{
@@ -13,7 +15,7 @@ use std::{
 #[derive(Parser)]
 #[command(version, about = "Slack from the command line, as yourself, across several workspaces")]
 struct Cli {
-    /// Workspace name, as `workspaces` shows it; optional when there is only one
+    /// a name from `workspaces`; optional if you have only one
     #[arg(short, long, global = true)]
     workspace: Option<String>,
     #[command(subcommand)]
@@ -28,51 +30,51 @@ enum Cmd {
     Workspaces,
     /// List your channels and direct messages with their ids
     Channels,
-    /// Show a channel's recent messages, oldest first, with each message's ts
+    /// Show recent messages or one thread, oldest first
     Read {
         /// a channel or person, by id or case-insensitive substring
         channel: String,
+        /// how many messages
         #[arg(short = 'n', long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
         count: u32,
-        /// show the whole thread whose first message has this ts
-        #[arg(short, long, conflicts_with = "count")]
+        /// show the whole thread that starts with this ts
+        #[arg(short, long, value_name = "TS", conflicts_with = "count")]
         thread: Option<String>,
     },
-    /// Search messages in every conversation you can see; Slack filters such as after:2026-12-01 and in:<#C012AB3CD> work
+    /// Search messages in every conversation you can see
     Search {
+        /// words and Slack filters, such as after:2026-12-01 or in:<#C012AB3CD>
         query: String,
+        /// how many messages, at most 20
         #[arg(short = 'n', long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=20))]
         count: u32,
     },
     /// Send a message as yourself
     Send {
-        /// an id, or the full name as `channels` shows it, such as #general or "@Ada Lovelace"
+        /// an id or a full name from `channels`, such as "#general"
         channel: String,
+        /// the text, in Markdown
         message: String,
-        /// reply in the thread whose first message has this ts; not the ts of a reply
-        #[arg(short, long)]
+        /// reply in the thread that starts with this ts
+        #[arg(short, long, value_name = "TS")]
         thread: Option<String>,
         /// attach a file; repeat for more
-        #[arg(long = "attach")]
+        #[arg(long, value_name = "FILE")]
         attach: Vec<PathBuf>,
+        /// send the text exactly as typed, not as Markdown
+        #[arg(long)]
+        plain: bool,
     },
-    /// Download the files of one message, by the ts that `read` shows
+    /// Save the files of one message
     Download {
         /// a channel or person, by id or case-insensitive substring
         channel: String,
+        /// the last field of the message's heading in `read`
         ts: String,
-        #[arg(long, default_value = ".")]
+        /// the folder to save in
+        #[arg(long, value_name = "DIR", default_value = ".")]
         out: PathBuf,
     },
-}
-
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value[key].as_str().unwrap_or("")
-}
-
-// Message text and names come from other people, so terminal escape sequences are removed.
-fn clean(s: &str) -> String {
-    s.chars().filter(|c| matches!(c, '\n' | '\t') || !c.is_control()).collect()
 }
 
 fn time(ts: &str) -> String {
@@ -95,17 +97,29 @@ fn user_name(user: &Value) -> String {
 struct Users<'a> {
     slack: &'a Slack,
     names: HashMap<String, String>,
+    handles: HashMap<String, String>,
 }
 
 impl<'a> Users<'a> {
     fn new(slack: &'a Slack) -> Self {
-        Self { slack, names: HashMap::new() }
+        Self { slack, names: HashMap::new(), handles: HashMap::new() }
     }
 
     fn load_all(&mut self) -> Result<()> {
         let users = self.slack.pages("users.list", &[], "members", usize::MAX)?;
-        self.names.extend(users.iter().map(|user| (text(user, "id").to_string(), user_name(user))));
+        for user in &users {
+            self.names.insert(text(user, "id").to_string(), user_name(user));
+            self.handles.insert(text(user, "name").to_string(), user_name(user));
+        }
         Ok(())
+    }
+
+    // Slack names a group message after its members' handles: mpdm-ada--sam--me-1.
+    fn group(&self, name: &str, me: &str) -> Option<String> {
+        let (handles, _) = name.strip_prefix("mpdm-")?.rsplit_once('-')?;
+        let others = handles.split("--").filter(|handle| *handle != me);
+        let names: Vec<_> = others.map(|h| self.handles.get(h).map_or(h, String::as_str)).collect();
+        Some(names.join(", "))
     }
 
     fn name(&mut self, id: &str) -> String {
@@ -121,63 +135,23 @@ impl<'a> Users<'a> {
     }
 }
 
-// Slack sends mentions and links as <...> and escapes only &, < and >.
-fn render(raw: &str, name: &mut dyn FnMut(&str) -> String) -> String {
-    let mut out = String::new();
-    let mut rest = raw;
-    while let Some((before, tail)) = rest.split_once('<') {
-        out.push_str(before);
-        let Some((inside, after)) = tail.split_once('>') else {
-            out.push('<');
-            rest = tail;
-            continue;
-        };
-        let (target, label) = inside.split_once('|').unwrap_or((inside, ""));
-        if let Some(id) = target.strip_prefix('@') {
-            out.push_str(&format!("@{}", name(id)));
-        } else if let Some(id) = target.strip_prefix('#') {
-            out.push_str(&format!("#{}", if label.is_empty() { id } else { label }));
-        } else if let Some(special) = target.strip_prefix('!') {
-            out.push_str(&if label.is_empty() { format!("@{special}") } else { label.to_string() });
-        } else if label.is_empty() || target.ends_with(label) {
-            out.push_str(target);
-        } else {
-            out.push_str(&format!("{label} ({target})"));
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    clean(&out.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
-}
-
-fn print_message(heading: &str, body: &str) {
-    println!("{}", clean(heading).replace('\n', " "));
-    for line in body.lines() {
-        println!("    {line}");
-    }
+fn one_line(s: &str) -> String {
+    clean(s).replace('\n', " ")
 }
 
 fn show(message: &Value, users: &mut Users) {
     let author = match text(message, "user") {
-        "" => text(message, "username").to_string(),
-        id => users.name(id),
+        "" => one_line(text(message, "username")),
+        id => one_line(&users.name(id)),
     };
     let ts = text(message, "ts");
     let replies = match message["reply_count"].as_u64() {
-        Some(n) if n > 0 => format!("  ({n} replies)"),
+        Some(1) => "(1 reply)".to_string(),
+        Some(n) if n > 0 => format!("({n} replies)"),
         _ => String::new(),
     };
-    let mut parts = vec![text(message, "text").to_string()];
-    if parts[0].is_empty() {
-        parts = message["attachments"].as_array().into_iter().flatten().map(|a| text(a, "fallback").to_string()).collect();
-    }
-    parts.extend(message["files"].as_array().into_iter().flatten().map(|f| format!("[file: {}]", text(f, "name"))));
-    let mut body = parts.join("\n");
-    // Slack gives events such as a huddle or a canvas edit a subtype but no text.
-    if body.is_empty() {
-        body = format!("[{}]", text(message, "subtype"));
-    }
-    print_message(&format!("{}  {author}{replies}  {ts}", time(ts)), &render(&body, &mut |id| users.name(id)));
+    let body = render::body(message, &mut |id| users.name(id));
+    print_message(&[&dim(&time(ts)), &bold(&author), &dim(&replies), &dim(ts)], &body);
 }
 
 struct Channel {
@@ -189,13 +163,17 @@ fn channels(slack: &Slack, users: &mut Users) -> Result<Vec<Channel>> {
     let params = [("types", "public_channel,private_channel,mpim,im"), ("exclude_archived", "true")];
     let found = slack.pages("users.conversations", &params, "channels", usize::MAX)?;
     users.load_all()?;
+    let me = slack.call("auth.test", &[])?;
     let mut all: Vec<Channel> = found
         .iter()
         .map(|c| Channel {
             id: text(c, "id").to_string(),
             label: match text(c, "user") {
-                "" => format!("#{}", text(c, "name")),
-                user => format!("@{}", clean(&users.name(user)).replace('\n', " ")),
+                "" => match users.group(text(c, "name"), text(&me, "user")) {
+                    Some(names) => format!("@{}", one_line(&names)),
+                    None => format!("#{}", text(c, "name")),
+                },
+                user => format!("@{}", one_line(&users.name(user))),
             },
         })
         .collect();
@@ -206,6 +184,11 @@ fn channels(slack: &Slack, users: &mut Users) -> Result<Vec<Channel>> {
 fn is_id(s: &str) -> bool {
     s.len() >= 9 && s.starts_with(['C', 'D', 'G']) && s.contains(|c: char| c.is_ascii_digit())
         && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+fn thread_of(permalink: &str) -> Option<String> {
+    let url = reqwest::Url::parse(permalink).ok()?;
+    url.query_pairs().find(|(key, _)| key == "thread_ts").map(|(_, ts)| clean(&ts))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -221,18 +204,23 @@ fn find(all: Vec<Channel>, wanted: &str, rule: Match) -> Result<Channel> {
     let is_exact = |c: &Channel| c.id == wanted || label(c) == name || (rule == Match::Partial && label(c)[1..] == name);
     let (exact, others): (Vec<_>, Vec<_>) = all.into_iter().partition(is_exact);
     let mut matches = exact;
-    let accept = !matches.is_empty() || rule == Match::Partial;
-    if matches.is_empty() {
+    let named = !matches.is_empty();
+    if !named {
         matches = others.into_iter().filter(|c| label(c).contains(&name)).collect();
     }
     if matches.is_empty() {
         bail!("no channel or direct message matches {wanted}");
     }
-    if accept && matches.len() == 1 {
+    if matches.len() == 1 && (named || rule == Match::Partial) {
         return Ok(matches.remove(0));
     }
     let list: Vec<_> = matches.iter().map(|c| format!("  {}  {}", c.label, c.id)).collect();
-    bail!("{wanted} does not name exactly one conversation; use an id or a full name:\n{}", list.join("\n"))
+    let problem = if !named && rule == Match::FullName {
+        format!("\"{wanted}\" is only part of a name; send needs a full name or an id")
+    } else {
+        format!("\"{wanted}\" matches {} conversations; use an id", list.len())
+    };
+    bail!("{problem}:\n{}", list.join("\n"))
 }
 
 fn resolve(slack: &Slack, users: &mut Users, wanted: &str, rule: Match) -> Result<Channel> {
@@ -240,6 +228,18 @@ fn resolve(slack: &Slack, users: &mut Users, wanted: &str, rule: Match) -> Resul
         return Ok(Channel { id: wanted.to_string(), label: wanted.to_string() });
     }
     find(channels(slack, users)?, wanted, rule)
+}
+
+fn message_blocks(message: &str, plain: bool) -> Value {
+    if plain {
+        let line = json!({ "type": "text", "text": message });
+        return json!([{ "type": "rich_text", "elements": [{ "type": "rich_text_section", "elements": [line] }] }]);
+    }
+    // In Slack's Markdown a typed @channel is only text, but these forms notify everyone.
+    let quiet = ["channel", "here", "everyone", "subteam"]
+        .iter()
+        .fold(message.to_string(), |s, word| s.replace(&format!("<!{word}"), &format!("&lt;!{word}")));
+    json!([{ "type": "markdown", "text": quiet }])
 }
 
 fn read_file(path: &Path) -> Result<(String, Vec<u8>)> {
@@ -270,8 +270,8 @@ fn download(slack: &Slack, channel: &str, ts: &str, out: &Path) -> Result<()> {
                 _ => file.clone(),
             };
             let path = out.join(local_name(id, text(&info, "name")));
-            let bytes = slack.download(text(&info, "url_private"), &path)?;
-            println!("{}  ({bytes} bytes)", path.display());
+            slack.download(text(&info, "url_private"), &path)?;
+            println!("{}", path.display());
             anyhow::Ok(())
         })();
         if let Err(e) = result {
@@ -285,10 +285,19 @@ fn download(slack: &Slack, channel: &str, ts: &str, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
     // Rust ignores SIGPIPE, so println! panics when a reader such as head closes the pipe.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-    let cli = Cli::parse();
+    match run(Cli::parse()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
     let connect = || Slack::connect(cli.workspace.as_deref());
     match cli.cmd {
         Cmd::Login => slack::login()?,
@@ -299,8 +308,10 @@ fn main() -> Result<()> {
         }
         Cmd::Channels => {
             let slack = connect()?;
-            for c in channels(&slack, &mut Users::new(&slack))? {
-                println!("{:40}  {}", c.label, c.id);
+            let all = channels(&slack, &mut Users::new(&slack))?;
+            let widest = all.iter().map(|c| width(&c.label)).max().unwrap_or(0);
+            for c in all {
+                println!("{}{}  {}", c.label, " ".repeat(widest - width(&c.label)), dim(&c.id));
             }
         }
         Cmd::Read { channel, count, thread } => {
@@ -318,6 +329,9 @@ fn main() -> Result<()> {
                     recent
                 }
             };
+            if messages.is_empty() {
+                eprintln!("No messages.");
+            }
             for message in &messages {
                 show(message, &mut users);
             }
@@ -330,15 +344,28 @@ fn main() -> Result<()> {
                 ("limit", &count.to_string()),
             ];
             let body = slack.call("assistant.search.context", &params)?;
+            let found: Vec<_> = body["results"]["messages"].as_array().into_iter().flatten().collect();
+            if found.is_empty() {
+                eprintln!("No matches.");
+                return Ok(());
+            }
             let mut users = Users::new(&slack);
-            for m in body["results"]["messages"].as_array().into_iter().flatten() {
+            // Slack names no conversation for a direct message, so the labels come from the channel list.
+            let labels: HashMap<_, _> = channels(&slack, &mut users)?.into_iter().map(|c| (c.id, c.label)).collect();
+            for m in found {
                 let ts = text(m, "message_ts");
-                let author = match text(m, "author_name") {
-                    "" => users.name(text(m, "author_user_id")),
-                    name => name.to_string(),
+                let author = match text(m, "author_user_id") {
+                    "" => one_line(text(m, "author_name")),
+                    id => one_line(&users.name(id)),
                 };
-                let heading = format!("{}  {author}  {}  {}  {ts}", time(ts), text(m, "channel_name"), text(m, "channel_id"));
-                print_message(&heading, &render(text(m, "content"), &mut |id| users.name(id)));
+                let id = text(m, "channel_id");
+                let label = labels.get(id).cloned().unwrap_or_else(|| format!("#{}", one_line(text(m, "channel_name"))));
+                let thread = match thread_of(text(m, "permalink")) {
+                    Some(parent) if parent != ts => format!("(reply in {parent})"),
+                    _ => String::new(),
+                };
+                let heading = [&dim(&time(ts)), &bold(&author), &label, &dim(&thread), &dim(id), &dim(ts)];
+                print_message(&heading.map(String::as_str), &render::mrkdwn(text(m, "content"), &mut |id| users.name(id)));
             }
         }
         Cmd::Download { channel, ts, out } => {
@@ -346,20 +373,20 @@ fn main() -> Result<()> {
             let channel = resolve(&slack, &mut Users::new(&slack), &channel, Match::Partial)?.id;
             download(&slack, &channel, &ts, &out)?;
         }
-        Cmd::Send { channel, message, thread, attach } => {
+        Cmd::Send { channel, message, thread, attach, plain } => {
             let files = attach.iter().map(|path| read_file(path)).collect::<Result<Vec<_>>>()?;
             let slack = connect()?;
             let channel = resolve(&slack, &mut Users::new(&slack), &channel, Match::FullName)?;
-            let escaped = message.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let blocks = message_blocks(&message, plain).to_string();
             let mut uploaded = Vec::new();
             for (name, bytes) in files {
                 uploaded.push(json!({ "id": slack.upload(&name, bytes)?, "title": name }));
             }
             let file_list = Value::from(uploaded).to_string();
             let (method, mut params) = if attach.is_empty() {
-                ("chat.postMessage", vec![("channel", channel.id.as_str()), ("text", &escaped)])
+                ("chat.postMessage", vec![("channel", channel.id.as_str()), ("blocks", &blocks)])
             } else {
-                let params = vec![("channel_id", channel.id.as_str()), ("initial_comment", &escaped), ("files", &file_list)];
+                let params = vec![("channel_id", channel.id.as_str()), ("blocks", &blocks), ("files", &file_list)];
                 ("files.completeUploadExternal", params)
             };
             if let Some(ts) = &thread {
@@ -367,11 +394,15 @@ fn main() -> Result<()> {
             }
             let body = slack
                 .call(method, &params)
-                .map_err(|e| anyhow!("{e:#}\nAfter a timeout, read the channel before you send again."))?;
+                .map_err(|e| match e.is::<reqwest::Error>() {
+                    true => anyhow!("{e:#}\nThe message may have been sent. Read the channel before you send again."),
+                    false => e,
+                })?;
             if attach.is_empty() {
                 println!("Sent to {}  {}", channel.label, text(&body, "ts"));
             } else {
-                println!("Sent to {} with {} file(s)", channel.label, attach.len());
+                let files = if attach.len() == 1 { "file" } else { "files" };
+                println!("Sent {} {files} to {}", attach.len(), channel.label);
             }
         }
     }
@@ -381,16 +412,6 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn renders_slack_markup() {
-        let raw = "<@U1> see <https://a.example|docs> in <#C1|general> <!here> a &lt; b &amp;amp; <https://b.example>";
-        assert_eq!(
-            render(raw, &mut |id| format!("name-{id}")),
-            "@name-U1 see docs (https://a.example) in #general @here a < b &amp; https://b.example"
-        );
-        assert_eq!(render("a\u{1b}[2Jb", &mut |id| id.to_string()), "a[2Jb");
-    }
 
     #[test]
     fn finds_one_channel_or_refuses() {
