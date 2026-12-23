@@ -9,9 +9,17 @@ Slack from the command line, as yourself, across several workspaces.
 It needs macOS or Linux, and Rust 1.88 or later.
 
 ```sh
-git clone https://github.com/paddo/slackjaw && cd slackjaw
-cargo install --path . --locked --root ~/.local   # installs ~/.local/bin/slackjaw; put that folder on your PATH
+cargo install slackjaw --locked
 ```
+
+From source:
+
+```sh
+git clone https://github.com/paddo/slackjaw && cd slackjaw
+cargo install --path . --locked
+```
+
+Both install `~/.cargo/bin/slackjaw`; put that folder on your PATH.
 
 ## Add a workspace
 
