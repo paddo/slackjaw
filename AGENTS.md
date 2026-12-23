@@ -5,7 +5,8 @@ Drive slackjaw by running the binary and reading stdout. A failure prints to std
 - The user runs `slackjaw login` in their own terminal. Never ask for a token in the conversation.
 - `slackjaw workspaces` lists the values for `-w`. Pass `-w` on every command.
 - `channels` prints one conversation per line. The last field is the id.
-- `read` and `search` print a heading line for each message, then the text indented by four spaces. Two spaces separate the heading fields. The last field is the ts; in `search` the field before it is the conversation id. Keep a ts as text, because its trailing zeros matter.
+- `unread` answers "what did I miss?". It marks nothing as read and does not find unread replies inside threads.
+- `read`, `unread` and `search` print a heading line for each message, then the text indented by four spaces. Two spaces separate the heading fields. The last field is the ts; in `search` and `unread` the field before it is the conversation id. Keep a ts as text, because its trailing zeros matter.
 - `send` takes Markdown, and `read` prints Markdown. Use `--plain` for text that must arrive exactly as typed.
 - `-t` takes the ts of the first message in a thread, not of a reply. `search` marks a reply with `(reply in <ts>)`: use that ts.
 - Reading is free. Take the id for `send` from `channels`. Before every `send`, show the user the workspace, the recipient and the text, and get their go-ahead.

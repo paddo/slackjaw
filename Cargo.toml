@@ -2,8 +2,11 @@
 name = "slackjaw"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Slack from the command line, as yourself, across several workspaces"
 license = "MIT"
+repository = "https://github.com/paddo/slackjaw"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1"
@@ -13,3 +16,4 @@ libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 rpassword = "7"
 serde_json = "1"
+unicode-width = "0.2"

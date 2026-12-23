@@ -107,17 +107,21 @@ impl Slack {
     }
 
     pub fn call(&self, method: &str, params: &[(&str, &str)]) -> Result<Value> {
-        let response = self
-            .http
-            .post(format!("{API}/{method}"))
-            .bearer_auth(&self.token)
-            .form(params)
-            .send()
-            .with_context(|| format!("calling {method}"))?;
-        if response.status() == 429 {
-            let wait = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).unwrap_or("60");
-            bail!("{method}: rate limited; try again in {wait} seconds");
-        }
+        let response = loop {
+            let request = self.http.post(format!("{API}/{method}")).bearer_auth(&self.token).form(params);
+            let response = request.send().with_context(|| format!("calling {method}"))?;
+            if response.status() != 429 {
+                break response;
+            }
+            let header = response.headers().get("retry-after").and_then(|v| v.to_str().ok());
+            let wait = header.and_then(|v| v.parse().ok()).unwrap_or(60).max(1);
+            if wait > 60 {
+                bail!("{method}: rate limited; try again in {wait} seconds");
+            }
+            // Slack did not process the request, so a repeat cannot send a message twice.
+            eprintln!("Slack asked for a pause of {wait} seconds.");
+            std::thread::sleep(Duration::from_secs(wait));
+        };
         let body: Value = response
             .error_for_status()
             .and_then(|r| r.json())

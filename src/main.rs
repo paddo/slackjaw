@@ -3,7 +3,7 @@ mod slack;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
-use render::{bold, clean, dim, print_message, text, width};
+use render::{bold, clean, dim, print_message, text, unsafe_char, width};
 use serde_json::{Value, json};
 use slack::Slack;
 use std::{
@@ -40,6 +40,12 @@ enum Cmd {
         /// show the whole thread that starts with this ts
         #[arg(short, long, value_name = "TS", conflicts_with = "count")]
         thread: Option<String>,
+    },
+    /// Show the unread messages of every conversation; marks nothing as read
+    Unread {
+        /// how many messages from each conversation, at most 100
+        #[arg(short = 'n', long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
+        count: u32,
     },
     /// Search messages in every conversation you can see
     Search {
@@ -108,18 +114,33 @@ impl<'a> Users<'a> {
     fn load_all(&mut self) -> Result<()> {
         let users = self.slack.pages("users.list", &[], "members", usize::MAX)?;
         for user in &users {
-            self.names.insert(text(user, "id").to_string(), user_name(user));
-            self.handles.insert(text(user, "name").to_string(), user_name(user));
+            let name = user_name(user);
+            self.names.insert(text(user, "id").to_string(), name.clone());
+            self.handles.insert(text(user, "name").to_string(), name);
         }
         Ok(())
     }
 
+    fn bot_name(&mut self, id: &str) -> String {
+        if id.is_empty() {
+            return "?".to_string();
+        }
+        if let Some(name) = self.names.get(id) {
+            return name.clone();
+        }
+        let name = match self.slack.call("bots.info", &[("bot", id)]) {
+            Ok(body) => text(&body["bot"], "name").to_string(),
+            Err(_) => "bot".to_string(),
+        };
+        self.names.insert(id.to_string(), name.clone());
+        name
+    }
+
     // Slack names a group message after its members' handles: mpdm-ada--sam--me-1.
-    fn group(&self, name: &str, me: &str) -> Option<String> {
-        let (handles, _) = name.strip_prefix("mpdm-")?.rsplit_once('-')?;
+    fn group(&self, name: &str, me: &str) -> String {
+        let handles = name.strip_prefix("mpdm-").and_then(|rest| rest.rsplit_once('-')).map_or(name, |(handles, _)| handles);
         let others = handles.split("--").filter(|handle| *handle != me);
-        let names: Vec<_> = others.map(|h| self.handles.get(h).map_or(h, String::as_str)).collect();
-        Some(names.join(", "))
+        others.map(|h| self.handles.get(h).map_or(h, String::as_str)).collect::<Vec<_>>().join(", ")
     }
 
     fn name(&mut self, id: &str) -> String {
@@ -139,10 +160,11 @@ fn one_line(s: &str) -> String {
     clean(s).replace('\n', " ")
 }
 
-fn show(message: &Value, users: &mut Users) {
-    let author = match text(message, "user") {
-        "" => one_line(text(message, "username")),
-        id => one_line(&users.name(id)),
+fn show(message: &Value, users: &mut Users, channel: Option<&Channel>) {
+    let author = match (text(message, "user"), text(message, "username")) {
+        ("", "") => one_line(&users.bot_name(text(message, "bot_id"))),
+        ("", name) => one_line(name),
+        (id, _) => one_line(&users.name(id)),
     };
     let ts = text(message, "ts");
     let replies = match message["reply_count"].as_u64() {
@@ -151,7 +173,8 @@ fn show(message: &Value, users: &mut Users) {
         _ => String::new(),
     };
     let body = render::body(message, &mut |id| users.name(id));
-    print_message(&[&dim(&time(ts)), &bold(&author), &dim(&replies), &dim(ts)], &body);
+    let (label, id) = channel.map_or(("", ""), |c| (&c.label, &c.id));
+    print_message(&[&dim(&time(ts)), &bold(&author), label, &dim(&replies), &dim(id), &dim(ts)], &body);
 }
 
 struct Channel {
@@ -159,8 +182,12 @@ struct Channel {
     label: String,
 }
 
-fn channels(slack: &Slack, users: &mut Users) -> Result<Vec<Channel>> {
-    let params = [("types", "public_channel,private_channel,mpim,im"), ("exclude_archived", "true")];
+fn channels(slack: &Slack, users: &mut Users, skip_muted: bool) -> Result<Vec<Channel>> {
+    let params = [
+        ("types", "public_channel,private_channel,mpim,im"),
+        ("exclude_archived", "true"),
+        ("exclude_muted", if skip_muted { "true" } else { "false" }),
+    ];
     let found = slack.pages("users.conversations", &params, "channels", usize::MAX)?;
     users.load_all()?;
     let me = slack.call("auth.test", &[])?;
@@ -169,10 +196,9 @@ fn channels(slack: &Slack, users: &mut Users) -> Result<Vec<Channel>> {
         .map(|c| Channel {
             id: text(c, "id").to_string(),
             label: match text(c, "user") {
-                "" => match users.group(text(c, "name"), text(&me, "user")) {
-                    Some(names) => format!("@{}", one_line(&names)),
-                    None => format!("#{}", text(c, "name")),
-                },
+                // Anyone can name a channel mpdm-ada-1, so the name alone does not make it a group message.
+                "" if c["is_mpim"] == true => format!("@{}", one_line(&users.group(text(c, "name"), text(&me, "user")))),
+                "" => format!("#{}", one_line(text(c, "name"))),
                 user => format!("@{}", one_line(&users.name(user))),
             },
         })
@@ -189,6 +215,59 @@ fn is_id(s: &str) -> bool {
 fn thread_of(permalink: &str) -> Option<String> {
     let url = reqwest::Url::parse(permalink).ok()?;
     url.query_pairs().find(|(key, _)| key == "thread_ts").map(|(_, ts)| clean(&ts))
+}
+
+#[derive(Default)]
+struct Unread {
+    messages: Vec<Value>,
+    more: bool,
+}
+
+// The newest 100 at most, oldest first.
+fn unread_messages(slack: &Slack, id: &str) -> Result<Unread> {
+    let info = match slack.call("conversations.info", &[("channel", id)]) {
+        // Slack lists the Slackbot conversation but does not let an app read it.
+        Err(e) if e.to_string().ends_with("channel_not_found") => return Ok(Unread::default()),
+        info => info?,
+    };
+    let channel = &info["channel"];
+    if channel["unread_count_display"] == 0 {
+        return Ok(Unread::default());
+    }
+    let mut body = slack.call("conversations.history", &[("channel", id), ("limit", "100")])?;
+    let mut messages: Vec<Value> = body["messages"].as_array_mut().map(std::mem::take).unwrap_or_default();
+    let fetched = messages.len();
+    // Every ts has the same number of digits, so text order is time order.
+    messages.retain(|m| text(m, "ts") > text(channel, "last_read"));
+    let more = messages.len() == fetched && body["has_more"] == true;
+    messages.retain(|m| !["channel_join", "channel_leave", "group_join", "group_leave"].contains(&text(m, "subtype")));
+    messages.reverse();
+    Ok(Unread { messages, more })
+}
+
+fn unread(slack: &Slack, count: usize) -> Result<()> {
+    let mut users = Users::new(slack);
+    let all = channels(slack, &mut users, true)?;
+    let mut found = Vec::new();
+    for group in all.chunks(8) {
+        found.extend(std::thread::scope(|scope| {
+            let tasks: Vec<_> = group.iter().map(|c| scope.spawn(|| unread_messages(slack, &c.id))).collect();
+            tasks.into_iter().map(|task| task.join().expect("unread thread panicked")).collect::<Result<Vec<_>>>()
+        })?);
+    }
+    if found.iter().all(|unread| unread.messages.is_empty() && !unread.more) {
+        eprintln!("No unread messages.");
+    }
+    for (channel, Unread { messages, more }) in all.iter().zip(&found) {
+        let shown = &messages[messages.len().saturating_sub(count)..];
+        if *more || shown.len() < messages.len() {
+            eprintln!("{}: older unread messages are not shown", channel.label);
+        }
+        for message in shown {
+            show(message, &mut users, Some(channel));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -227,7 +306,7 @@ fn resolve(slack: &Slack, users: &mut Users, wanted: &str, rule: Match) -> Resul
     if is_id(wanted) {
         return Ok(Channel { id: wanted.to_string(), label: wanted.to_string() });
     }
-    find(channels(slack, users)?, wanted, rule)
+    find(channels(slack, users, false)?, wanted, rule)
 }
 
 fn message_blocks(message: &str, plain: bool) -> Value {
@@ -235,10 +314,14 @@ fn message_blocks(message: &str, plain: bool) -> Value {
         let line = json!({ "type": "text", "text": message });
         return json!([{ "type": "rich_text", "elements": [{ "type": "rich_text_section", "elements": [line] }] }]);
     }
-    // In Slack's Markdown a typed @channel is only text, but these forms notify everyone.
-    let quiet = ["channel", "here", "everyone", "subteam"]
-        .iter()
-        .fold(message.to_string(), |s, word| s.replace(&format!("<!{word}"), &format!("&lt;!{word}")));
+    // A typed @channel is only text, but <!channel> and its variants notify people. <!-- is left alone.
+    let mut quiet = String::new();
+    for (i, part) in message.split("<!").enumerate() {
+        if i > 0 {
+            quiet.push_str(if part.starts_with(|c: char| c.is_alphabetic()) { "&lt;!" } else { "<!" });
+        }
+        quiet.push_str(part);
+    }
     json!([{ "type": "markdown", "text": quiet }])
 }
 
@@ -251,7 +334,7 @@ fn read_file(path: &Path) -> Result<(String, Vec<u8>)> {
 // The sender chose the name, so it must not leave the output directory. The id in front keeps the
 // many files called image.png apart.
 fn local_name(id: &str, name: &str) -> String {
-    let safe: String = name.chars().map(|c| if c.is_control() || c == '/' { '_' } else { c }).collect();
+    let safe: String = name.chars().map(|c| if unsafe_char(c) || c == '/' { '_' } else { c }).collect();
     format!("{id}-{safe}")
 }
 
@@ -308,7 +391,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Channels => {
             let slack = connect()?;
-            let all = channels(&slack, &mut Users::new(&slack))?;
+            let all = channels(&slack, &mut Users::new(&slack), false)?;
             let widest = all.iter().map(|c| width(&c.label)).max().unwrap_or(0);
             for c in all {
                 println!("{}{}  {}", c.label, " ".repeat(widest - width(&c.label)), dim(&c.id));
@@ -333,9 +416,10 @@ fn run(cli: Cli) -> Result<()> {
                 eprintln!("No messages.");
             }
             for message in &messages {
-                show(message, &mut users);
+                show(message, &mut users, None);
             }
         }
+        Cmd::Unread { count } => unread(&connect()?, count as usize)?,
         Cmd::Search { query, count } => {
             let slack = connect()?;
             let params = [
@@ -351,7 +435,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             let mut users = Users::new(&slack);
             // Slack names no conversation for a direct message, so the labels come from the channel list.
-            let labels: HashMap<_, _> = channels(&slack, &mut users)?.into_iter().map(|c| (c.id, c.label)).collect();
+            let labels: HashMap<_, _> = channels(&slack, &mut users, false)?.into_iter().map(|c| (c.id, c.label)).collect();
             for m in found {
                 let ts = text(m, "message_ts");
                 let author = match text(m, "author_user_id") {
@@ -430,6 +514,13 @@ mod tests {
         for refused in ["dev", "canada", "lovelace", "@Sam"] {
             assert_eq!(found(refused, Match::FullName), None, "{refused}");
         }
+    }
+
+    #[test]
+    fn a_sent_message_cannot_notify_a_channel() {
+        let sent = |s: &str| message_blocks(s, false)[0]["text"].as_str().unwrap().to_string();
+        assert_eq!(sent("<!channel> <!Here|x> <!group>"), "&lt;!channel> &lt;!Here|x> &lt;!group>");
+        assert_eq!(sent("<!-- note --> a < b"), "<!-- note --> a < b");
     }
 
     #[test]

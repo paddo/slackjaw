@@ -1,5 +1,9 @@
 use serde_json::Value;
 use std::{io::IsTerminal, sync::OnceLock};
+use unicode_width::UnicodeWidthStr;
+
+const KNOWN_BLOCKS: [&str; 9] =
+    ["rich_text", "table", "header", "section", "context", "actions", "markdown", "image", "divider"];
 
 type Names<'a> = &'a mut dyn FnMut(&str) -> String;
 
@@ -11,9 +15,14 @@ fn list<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
     value[key].as_array().into_iter().flatten()
 }
 
-// Message text and names come from other people, so terminal escape sequences are removed.
+// Message text and names come from other people. Control characters can drive the terminal, and
+// line separators and direction overrides can make a name or a file type look like another.
+pub fn unsafe_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 pub fn clean(s: &str) -> String {
-    s.chars().filter(|c| matches!(c, '\n' | '\t') || !c.is_control()).collect()
+    s.chars().filter(|c| matches!(c, '\n' | '\t') || !unsafe_char(*c)).collect()
 }
 
 fn terminal() -> bool {
@@ -41,13 +50,15 @@ fn mark(s: &str, code: &str, markdown: &str) -> String {
 
 pub fn width(s: &str) -> usize {
     let mut escape = false;
-    s.chars()
+    let visible: String = s
+        .chars()
         .filter(|c| {
-            let visible = !escape && *c != '\x1b';
+            let shown = !escape && *c != '\x1b';
             escape = (escape && *c != 'm') || *c == '\x1b';
-            visible
+            shown
         })
-        .count()
+        .collect();
+    visible.width()
 }
 
 fn columns() -> usize {
@@ -73,11 +84,16 @@ fn wrap(line: &str, columns: usize) -> Vec<String> {
     lines
 }
 
+// A line that opens and closes on itself is inline code.
+fn is_fence(line: &str) -> bool {
+    line.trim_start_matches("\x1b[2m").trim_start().strip_prefix("```").is_some_and(|rest| !rest.contains("```"))
+}
+
 pub fn print_message(heading: &[&str], body: &str) {
     println!("{}", heading.iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join("  "));
     let mut code = false;
     for line in body.lines() {
-        let fence = width(line) == 3 && line.contains("```");
+        let fence = is_fence(line);
         code ^= fence;
         if terminal() && !code && !fence && !line.starts_with("| ") {
             for part in wrap(line, columns() - 4) {
@@ -128,7 +144,7 @@ fn emoji(element: &Value) -> String {
         .split('-')
         .map(|hex| u32::from_str_radix(hex, 16).ok().and_then(char::from_u32))
         .collect();
-    unicode.unwrap_or_else(|| format!(":{}:", clean(text(element, "name"))))
+    clean(&unicode.unwrap_or_else(|| format!(":{}:", text(element, "name"))))
 }
 
 fn inline(element: &Value, name: Names) -> String {
@@ -136,6 +152,7 @@ fn inline(element: &Value, name: Names) -> String {
         "link" => clean(&link(text(element, "url"), text(element, "text"))),
         "user" => format!("@{}", clean(&name(text(element, "user_id")))),
         "channel" => format!("#{}", clean(text(element, "channel_id"))),
+        "usergroup" => format!("@{}", clean(text(element, "usergroup_id"))),
         "broadcast" => format!("@{}", clean(text(element, "range"))),
         "emoji" => emoji(element),
         "date" => clean(text(element, "fallback")),
@@ -163,8 +180,8 @@ fn rich_text(block: &Value, name: Names) -> String {
     for element in list(block, "elements") {
         parts.push(match text(element, "type") {
             "rich_text_list" => {
-                let indent = "  ".repeat(element["indent"].as_u64().unwrap_or(0) as usize);
-                let first = element["offset"].as_u64().unwrap_or(0) + 1;
+                let indent = "  ".repeat(element["indent"].as_u64().unwrap_or(0).min(8) as usize);
+                let first = element["offset"].as_u64().unwrap_or(0).min(1_000_000) + 1;
                 let items: Vec<_> = (first..)
                     .zip(list(element, "elements"))
                     .map(|(n, item)| {
@@ -257,15 +274,12 @@ fn blocks(parent: &Value, name: Names) -> String {
 }
 
 fn attachment(a: &Value, name: Names) -> String {
-    let mut lines = vec![
-        mrkdwn(text(a, "pretext"), name),
-        clean(&link(text(a, "title_link"), text(a, "title"))),
-        mrkdwn(text(a, "text"), name),
-        blocks(a, name),
-    ];
-    if text(a, "title_link").is_empty() {
-        lines[1] = clean(text(a, "title"));
-    }
+    let title = match text(a, "title_link") {
+        "" => text(a, "title").to_string(),
+        url => link(url, text(a, "title")),
+    };
+    let mut lines =
+        vec![mrkdwn(text(a, "pretext"), name), clean(&title), mrkdwn(text(a, "text"), name), blocks(a, name)];
     lines.extend(list(a, "fields").map(|f| format!("{}: {}", clean(text(f, "title")), mrkdwn(text(f, "value"), name))));
     lines.retain(|line| !line.is_empty());
     if lines.is_empty() {
@@ -276,8 +290,9 @@ fn attachment(a: &Value, name: Names) -> String {
 
 pub fn body(message: &Value, name: Names) -> String {
     let mut parts = vec![blocks(message, name)];
-    if parts[0].is_empty() {
-        parts[0] = mrkdwn(text(message, "text"), name);
+    let unknown = list(message, "blocks").any(|b| !KNOWN_BLOCKS.contains(&text(b, "type")));
+    if parts[0].is_empty() || unknown {
+        parts.push(mrkdwn(text(message, "text"), name));
     }
     // A preview of a web page repeats the link; a shared message or an app's attachment is content.
     let is_preview = |a: &Value| !text(a, "from_url").is_empty() && a["is_msg_unfurl"] != true;
@@ -304,6 +319,30 @@ mod tests {
             "@name-U1 see [docs](https://a.example) in #general @here a < b &amp; https://b.example"
         );
         assert_eq!(mrkdwn("a\u{1b}[2Jb", &mut |id| id.to_string()), "a[2Jb");
+    }
+
+    #[test]
+    fn removes_characters_that_drive_or_mislead_a_terminal() {
+        let emoji = json!({"type": "emoji", "name": "x", "unicode": "1b-5b-32-4a"});
+        assert_eq!(inline(&emoji, &mut |id| id.to_string()), "[2J");
+        assert_eq!(clean("a\u{202e}gnp.exe\u{2066}\u{9b}"), "agnp.exe");
+    }
+
+    #[test]
+    fn keeps_content_it_does_not_recognise() {
+        let message = json!({"text": "real text", "blocks": [{"type": "video"}]});
+        assert_eq!(body(&message, &mut |id| id.to_string()), "[video]\nreal text");
+        let group = json!({"type": "usergroup", "usergroup_id": "S1"});
+        assert_eq!(inline(&group, &mut |id| id.to_string()), "@S1");
+        let list = json!({"elements": [{"type": "rich_text_list", "indent": u64::MAX, "offset": u64::MAX, "elements": [
+            {"elements": [{"type": "text", "text": "a"}]}]}]});
+        assert!(rich_text(&list, &mut |id| id.to_string()).ends_with("- a"));
+    }
+
+    #[test]
+    fn finds_code_fences() {
+        assert!(is_fence("```") && is_fence("```rust") && is_fence("\x1b[2m```\x1b[0m"));
+        assert!(!is_fence("```inline```") && !is_fence("text"));
     }
 
     #[test]
